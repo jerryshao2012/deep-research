@@ -13,6 +13,7 @@ against the most recent baseline with the same manifest.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -28,6 +29,7 @@ if str(_project_root) not in sys.path:
 
 # Local imports from same scripts directory
 from golden_dataset_metrics import (
+    METRIC_NAMES,
     convert_csv_to_markdown,
     generate_golden_dataset_report,
     score_dataset_file,
@@ -61,13 +63,39 @@ def _manifest_hash(manifest: dict) -> str:
 
 def _collect_metrics(metrics_csv_path: Path, report_path: Path, elapsed: float) -> dict:
     """Collect quality and completeness metrics from pipeline outputs."""
-    metrics: dict[str, object] = {"runtime_seconds": round(elapsed, 2)}
+    metrics: dict[str, object] = {
+        "runtime_seconds": round(elapsed, 2),
+        "model_name": os.environ.get("MODEL_NAME", os.environ.get("AZURE_OPENAI_DEPLOYMENT", "unknown")),
+    }
 
     if metrics_csv_path.is_file():
         metrics["has_metrics_csv"] = True
         metrics["metrics_csv_size_bytes"] = metrics_csv_path.stat().st_size
+        totals: dict[str, list[float]] = {m: [] for m in METRIC_NAMES}
+        with metrics_csv_path.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                for m in METRIC_NAMES:
+                    raw = row.get(m)
+                    if raw is not None and str(raw).strip():
+                        try:
+                            totals[m].append(float(raw))
+                        except ValueError:
+                            pass
+        mean_scores = {
+            m: round(sum(vals) / len(vals), 3)
+            for m, vals in totals.items()
+            if vals
+        }
+        metrics["mean_scores"] = mean_scores
+        metrics["overall_mean_score"] = (
+            round(sum(mean_scores.values()) / len(mean_scores), 3)
+            if mean_scores
+            else None
+        )
     else:
         metrics["has_metrics_csv"] = False
+        metrics["mean_scores"] = {}
+        metrics["overall_mean_score"] = None
 
     if report_path.is_file():
         metrics["has_final_report"] = True
@@ -76,6 +104,46 @@ def _collect_metrics(metrics_csv_path: Path, report_path: Path, elapsed: float) 
         metrics["has_final_report"] = False
 
     return metrics
+
+
+def _compare_golden_metrics(
+    base_m: dict, cand_m: dict, score_tolerance: float = 0.1
+) -> dict[str, object]:
+    """Compare candidate golden-dataset quality scores and completeness without byte-size noise."""
+    diffs: dict[str, dict[str, object]] = {}
+    for flag in ("has_metrics_csv", "has_final_report"):
+        if base_m.get(flag) and not cand_m.get(flag):
+            diffs[flag] = {"baseline": base_m.get(flag), "candidate": cand_m.get(flag)}
+
+    base_overall = base_m.get("overall_mean_score")
+    cand_overall = cand_m.get("overall_mean_score")
+    if isinstance(base_overall, (int, float)) and isinstance(cand_overall, (int, float)):
+        if cand_overall < base_overall - score_tolerance:
+            diffs["overall_mean_score"] = {
+                "baseline": base_overall,
+                "candidate": cand_overall,
+            }
+
+    base_scores = base_m.get("mean_scores") or {}
+    cand_scores = cand_m.get("mean_scores") or {}
+    if isinstance(base_scores, dict) and isinstance(cand_scores, dict):
+        for metric_name, b_val in base_scores.items():
+            c_val = cand_scores.get(metric_name)
+            if (
+                isinstance(b_val, (int, float))
+                and isinstance(c_val, (int, float))
+                and c_val < b_val - score_tolerance * 2
+            ):
+                diffs[f"mean_scores.{metric_name}"] = {
+                    "baseline": b_val,
+                    "candidate": c_val,
+                }
+
+    return {
+        "comparable": True,
+        "diffs": diffs,
+        "verdict": "regression_detected" if diffs else "unchanged",
+    }
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
@@ -219,18 +287,7 @@ def main() -> None:
     if args.eval_mode == "candidate" and baseline:
         base_m = baseline.get("metrics", {})
         cand_m = run_metrics
-        comparison: dict[str, object] = {"comparable": True, "diffs": {}}
-        for key in sorted(set(list(base_m.keys()) + list(cand_m.keys()))):
-            if key == "runtime_seconds":
-                continue
-            bv = base_m.get(key)
-            cv = cand_m.get(key)
-            if bv != cv:
-                comparison["diffs"][key] = {"baseline": bv, "candidate": cv}
-        if comparison.get("diffs"):
-            comparison["verdict"] = "regression_detected"
-        else:
-            comparison["verdict"] = "unchanged"
+        comparison = _compare_golden_metrics(base_m, cand_m)
         record["comparison"] = comparison
 
         print(f"\nEvaluation — {args.eval_mode} vs baseline")

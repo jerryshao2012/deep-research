@@ -105,6 +105,9 @@ class CompletionState(FilesystemState, PlanningState):
     citation_corrections_used: Annotated[NotRequired[int], OmitFromInput]
     verification_round: Annotated[NotRequired[int], OmitFromInput]
     verification_feedback: Annotated[NotRequired[str | None], OmitFromInput]
+    verification_history: Annotated[
+        NotRequired[list[dict[str, Any]]], OmitFromInput
+    ]
     _eval_logged: Annotated[NotRequired[bool], OmitFromInput]
     _eval_pending: Annotated[NotRequired[bool], OmitFromInput]
     _streamed_files: Annotated[

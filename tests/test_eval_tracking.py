@@ -184,3 +184,120 @@ def test_parser_accepts_eval_arguments() -> None:
     assert args.input_csv == "dataset.csv"
     assert args.eval_mode == "baseline"
     assert args.output_dir == "./output"
+
+
+def test_collect_run_metrics_and_log_server_metrics_include_verification_history(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from research_agent.research_subagent.utils.eval_tracking import log_server_metrics
+
+    verification_history = [
+        {
+            "round": 1,
+            "status": "needs_revision",
+            "sufficiency_score": 0.55,
+            "root_causes": ["citation:placeholder_source", "sufficiency:low_score"],
+            "gap_count": 1,
+        },
+        {
+            "round": 2,
+            "status": "complete",
+            "sufficiency_score": 0.91,
+            "root_causes": [],
+            "gap_count": 0,
+        },
+    ]
+    result = {
+        "messages": [
+            {"role": "assistant", "content": "", "tool_calls": [{"name": "task"}]},
+            {"role": "tool", "name": "task", "content": "done"},
+        ],
+        "files": {
+            "/golden_dataset_metrics.md": {"value": "ok"},
+            "/final_report.md": {"value": "ok"},
+        },
+        "verification_history": verification_history,
+    }
+
+    metrics = collect_run_metrics(result, runtime_seconds=4.0, stream_fallback_used=False)
+    assert metrics["verification"]["rounds"] == 2
+    assert metrics["verification"]["passed_first_try"] is False
+    assert metrics["verification"]["root_causes"] == [
+        "citation:placeholder_source",
+        "sufficiency:low_score",
+    ]
+    assert metrics["verification"]["final_sufficiency_score"] == 0.91
+
+    history_file = tmp_path / "server_runs.jsonl"
+    asyncio.run(
+        log_server_metrics(
+            messages=result["messages"],
+            files=result["files"],
+            runtime_seconds=4.0,
+            model_name="glm-4.7-flash:latest",
+            context={"skill": "golden-dataset"},
+            history_file=history_file,
+            verification_history=verification_history,
+        )
+    )
+    logged = load_jsonl(history_file)
+    assert len(logged) == 1
+    assert logged[0]["metrics"]["verification"]["root_causes"] == [
+        "citation:placeholder_source",
+        "sufficiency:low_score",
+    ]
+
+
+def test_score_dataset_collect_metrics_computes_mean_scores_without_size_noise(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    _scripts_dir = (
+        Path(__file__).resolve().parent.parent
+        / ".deepagents"
+        / "skills"
+        / "golden-dataset"
+        / "scripts"
+    )
+    if str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
+    from score_dataset import _collect_metrics, _compare_golden_metrics
+
+    metrics_csv = tmp_path / "sample-with-metrics.csv"
+    metrics_csv.write_text(
+        "ID,Question,Answer,Similarity,Relevance,Coherence,Groundedness\n"
+        "1,Q1,A1,4,5,4,5\n"
+        "2,Q2,A2,4,3,4,5\n",
+        encoding="utf-8",
+    )
+    report_md = tmp_path / "sample_report.md"
+    report_md.write_text("# Report\nSome content here.\n", encoding="utf-8")
+
+    m1 = _collect_metrics(metrics_csv, report_md, elapsed=2.5)
+    assert m1["mean_scores"] == {
+        "Similarity": 4.0,
+        "Relevance": 4.0,
+        "Coherence": 4.0,
+        "Groundedness": 5.0,
+    }
+    assert m1["overall_mean_score"] == 4.25
+
+    # Changing report text length slightly with identical quality scores must NOT flag regression
+    report_md.write_text("# Report\nSome longer content here with extra prose!\n", encoding="utf-8")
+    m2 = _collect_metrics(metrics_csv, report_md, elapsed=2.7)
+    comp_same = _compare_golden_metrics(m1, m2)
+    assert comp_same["verdict"] == "unchanged"
+
+    # Dropping quality scores significantly flags regression_detected
+    metrics_csv.write_text(
+        "ID,Question,Answer,Similarity,Relevance,Coherence,Groundedness\n"
+        "1,Q1,A1,2,2,2,2\n",
+        encoding="utf-8",
+    )
+    m3 = _collect_metrics(metrics_csv, report_md, elapsed=2.8)
+    comp_worse = _compare_golden_metrics(m1, m3)
+    assert comp_worse["verdict"] == "regression_detected"
+

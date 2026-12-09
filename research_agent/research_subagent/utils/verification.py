@@ -12,7 +12,9 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from langchain_core.messages import HumanMessage
 
@@ -248,7 +250,43 @@ def make_verdict(
     return "complete"
 
 
-def format_feedback(verdict: VerificationVerdict) -> str:
+def extract_verdict_root_causes(verdict: VerificationVerdict) -> list[str]:
+    """Extract deterministic root-cause tags from a verification verdict."""
+    causes: list[str] = []
+    for defect in verdict.citation_defects:
+        tag = f"citation:{defect.code}"
+        if tag not in causes:
+            causes.append(tag)
+    if not verdict.citation_defects:
+        for res in verdict.grounding_results:
+            if not res.grounded or not res.reachable:
+                tag = f"grounding:{res.category.value}"
+                if tag not in causes:
+                    causes.append(tag)
+        if verdict.status == "needs_revision" and verdict.sufficiency_score < _SUFFICIENCY_THRESHOLD:
+            causes.append("sufficiency:low_score")
+        if len(verdict.adversarial_gaps) > _MAX_ADVERSARIAL_GAPS:
+            causes.append("coverage:adversarial_gaps")
+    return causes
+
+
+def summarize_verdict_entry(
+        verdict: VerificationVerdict, round_num: int
+) -> dict[str, Any]:
+    """Summarize one verification round for state history and eval logs."""
+    return {
+        "round": round_num,
+        "status": verdict.status,
+        "sufficiency_score": round(float(verdict.sufficiency_score), 3),
+        "root_causes": extract_verdict_root_causes(verdict),
+        "gap_count": len(verdict.adversarial_gaps),
+    }
+
+
+def format_feedback(
+        verdict: VerificationVerdict,
+        prior_history: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
     """Render a ``VerificationVerdict`` as a ``SystemMessage``-ready XML block.
 
     The block follows the same pattern as ``<wiki_context>`` and
@@ -260,6 +298,21 @@ def format_feedback(verdict: VerificationVerdict) -> str:
         "",
         f"Sufficiency score: {verdict.sufficiency_score:.2f} / 1.0",
     ]
+
+    if prior_history:
+        prior_causes = [
+            f"Round {entry.get('round', idx + 1)}: {', '.join(entry.get('root_causes', []))}"
+            for idx, entry in enumerate(prior_history)
+            if entry.get("root_causes")
+        ]
+        if prior_causes:
+            lines.extend((
+                "",
+                "<PriorVerificationAttempts>",
+                "Do not re-introduce issues resolved in earlier rounds:",
+                *(f"  - {item}" for item in prior_causes),
+                "</PriorVerificationAttempts>",
+            ))
 
     if verdict.citation_defects:
         lines.extend(("", "Citation preflight issues:"))

@@ -10,13 +10,24 @@ developer review.
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+import os
 import statistics
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from research_agent.research_subagent.utils.eval_tracking import load_jsonl
+from research_agent.research_subagent.utils.eval_tracking import (
+    append_jsonl,
+    get_git_sha,
+    load_jsonl,
+    utc_now_iso,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +36,10 @@ _DEFAULT_WINDOW_DAYS = 30
 
 # Number of recent runs to aggregate for a robust baseline.
 _BASELINE_WINDOW_SIZE = 10
+
+DEFAULT_SIM_LEDGER_PATH = Path("./output/eval_history/sim_ledger.jsonl")
+FALLBACK_SIM_LEDGER_PATH = Path(".deepagents/sim_ledger.jsonl")
+_VALID_SIM_STATUSES = frozenset({"active", "discarded", "superseded", "trial"})
 
 
 # ---------------------------------------------------------------------------
@@ -76,12 +91,19 @@ def analyze_eval_trends(
     total_tokens_list: list[int] = []
     latencies: list[float] = []
     correction_types: dict[str, int] = {}
+    verification_root_causes: dict[str, int] = {}
+    model_buckets: dict[str, dict[str, Any]] = {}
     topic_failures: dict[str, list[float]] = {}  # topic → list of success rates
     experiment_groups: dict[str, list[dict[str, Any]]] = {}
 
     for rec in records:
         metrics = rec.get("metrics", {})
         summary = rec.get("summary", {})
+        family = normalize_model_family(str(rec.get("model_name", "") or ""))
+        bucket = model_buckets.setdefault(
+            family, {"runs": 0, "success_rates": [], "root_causes": {}}
+        )
+        bucket["runs"] += 1
 
         # Success rate
         sr = summary.get(
@@ -90,6 +112,7 @@ def analyze_eval_trends(
         )
         if isinstance(sr, (int, float)):
             success_rates.append(float(sr))
+            bucket["success_rates"].append(float(sr))
 
         # Token efficiency
         tt = summary.get(
@@ -108,6 +131,13 @@ def analyze_eval_trends(
         corrections = metrics.get("self_correction", {})
         for ctype in corrections.get("correction_types", []):
             correction_types[ctype] = correction_types.get(ctype, 0) + 1
+
+        # Verification root causes (Step 1 -> Step 2 bridge)
+        verif = metrics.get("verification", {})
+        for rc in verif.get("root_causes", []):
+            rc_str = str(rc)
+            verification_root_causes[rc_str] = verification_root_causes.get(rc_str, 0) + 1
+            bucket["root_causes"][rc_str] = bucket["root_causes"].get(rc_str, 0) + 1
 
         # Topic failure rates (only when questions were logged).
         ctx = rec.get("context", {})
@@ -164,6 +194,25 @@ def analyze_eval_trends(
             ),
         }
 
+    sorted_verif_causes = [
+        {"root_cause": rc, "count": cnt}
+        for rc, cnt in sorted(
+            verification_root_causes.items(), key=lambda x: x[1], reverse=True
+        )
+    ]
+    model_breakdown = {
+        fam: {
+            "runs": data["runs"],
+            "avg_success_rate": (
+                sum(data["success_rates"]) / len(data["success_rates"])
+                if data["success_rates"]
+                else None
+            ),
+            "root_causes": data["root_causes"],
+        }
+        for fam, data in model_buckets.items()
+    }
+
     return {
         "window_days": window_days,
         "record_count": len(records),
@@ -179,6 +228,8 @@ def analyze_eval_trends(
             sum(latencies) / len(latencies) if latencies else None
         ),
         "top_failure_patterns": top_failure_patterns,
+        "verification_root_causes": sorted_verif_causes,
+        "model_breakdown": model_breakdown,
         "topic_failure_rates": topic_failure_rates,
         "experiments": experiment_summaries,
     }
@@ -261,6 +312,14 @@ def generate_improvement_suggestions(analysis: dict[str, Any]) -> str:
         lines.append("## Top Failure Patterns")
         for p in top_patterns:
             lines.append(f"- `{p['pattern']}`: {p['count']} occurrences")
+
+    # Verification root causes.
+    verif_causes = analysis.get("verification_root_causes", [])
+    if verif_causes:
+        lines.append("")
+        lines.append("## Top Verification Root Causes")
+        for item in verif_causes[:5]:
+            lines.append(f"- `{item['root_cause']}`: {item['count']} occurrences")
 
     # Topic failure rates.
     topic_rates = analysis.get("topic_failure_rates", {})
@@ -379,3 +438,284 @@ def compute_baseline_from_history(
             statistics.median(latencies) if latencies else None
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Self-Improvement Memory (SIM) Ledger & Continual RSI (arXiv:2611.18856)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SIMEntry:
+    """Structured record of one harness optimization attempt in SIM."""
+
+    root_cause_id: str
+    hypothesis: str
+    target: str
+    edit_summary: str
+    rationale: str
+    predicted_outcome: str
+    observed_outcome: dict[str, Any]
+    provenance: dict[str, Any]
+    mutation_operator: str = "manual"
+    lesson: str = ""
+    status: str = "trial"
+
+
+def normalize_model_family(model_name: str) -> str:
+    """Map raw model identifiers to canonical model families for CRSI transfer."""
+    # ponytail: prefix heuristic; upgrade to provider registry metadata if custom aliases proliferate
+    raw = (model_name or "").strip().lower()
+    if not raw or raw == "n/a":
+        return "unknown"
+    if raw == "*":
+        return "*"
+    if "claude" in raw or "anthropic" in raw:
+        return "anthropic"
+    if "gemini" in raw:
+        return "gemini"
+    if raw.startswith(("gpt-", "o1", "o3", "o4")) or "openai" in raw:
+        return "openai"
+    if ":" in raw or raw.startswith(("glm", "qwen", "llama", "mistral", "deepseek", "gemma", "phi")):
+        return "ollama_local"
+    return "other"
+
+
+def record_sim_entry(
+        ledger_path: Path,
+        entry: SIMEntry | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate, stamp provenance, and append one SIM attempt to the JSONL ledger."""
+    payload = asdict(entry) if isinstance(entry, SIMEntry) else dict(entry)
+    for req in ("root_cause_id", "hypothesis", "target", "edit_summary", "rationale"):
+        if not str(payload.get(req, "")).strip():
+            raise ValueError(f"SIM entry missing required field: {req}")
+
+    status = str(payload.get("status", "trial")).strip().lower()
+    if status not in _VALID_SIM_STATUSES:
+        raise ValueError(f"Unsupported SIM status: {status}")
+    payload["status"] = status
+    payload.setdefault("predicted_outcome", "")
+    payload.setdefault("observed_outcome", {})
+    payload.setdefault("mutation_operator", "manual")
+    payload.setdefault("lesson", "")
+
+    prov = dict(payload.get("provenance") or {})
+    model_name = str(prov.get("model_name") or os.environ.get("MODEL_NAME", "unknown"))
+    prov["model_name"] = model_name
+    prov.setdefault("model_family", normalize_model_family(model_name))
+    prov.setdefault("skill", "*")
+    prov.setdefault("git_sha", get_git_sha())
+    prov.setdefault("timestamp_utc", utc_now_iso())
+    payload["provenance"] = prov
+
+    append_jsonl(ledger_path, payload)
+    return payload
+
+
+def _load_merged_sim_records(
+        ledger_path: Path,
+        extra_paths: Sequence[Path] = (),
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    seen_paths: set[Path] = set()
+    for candidate in (*extra_paths, ledger_path):
+        resolved = candidate.resolve() if candidate.exists() else candidate
+        if resolved in seen_paths or not candidate.exists():
+            continue
+        seen_paths.add(resolved)
+        records.extend(load_jsonl(candidate))
+    return records
+
+
+def group_sim_by_root_cause(
+        ledger_path: Path,
+        *,
+        extra_ledger_paths: Sequence[Path] = (),
+) -> dict[str, list[dict[str, Any]]]:
+    """Group all historical SIM edits by root_cause_id while retaining failed attempts."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in _load_merged_sim_records(ledger_path, extra_ledger_paths):
+        rc_id = str(rec.get("root_cause_id", "")).strip()
+        if rc_id:
+            grouped.setdefault(rc_id, []).append(rec)
+    return grouped
+
+
+def format_sim_for_optimizer(
+        ledger_path: Path,
+        *,
+        target: str | None = None,
+        model_name: str | None = None,
+) -> str:
+    """Format grouped SIM history for Proposer/Selector prompts."""
+    grouped = group_sim_by_root_cause(
+        ledger_path, extra_ledger_paths=(FALLBACK_SIM_LEDGER_PATH,)
+    )
+    if not grouped:
+        return "# Self-Improvement Memory (SIM)\n\nNo prior SIM entries recorded.\n"
+
+    filter_family = normalize_model_family(model_name) if model_name else None
+    lines = ["# Self-Improvement Memory (SIM)", ""]
+    shown = 0
+    for rc_id, attempts in grouped.items():
+        filtered = [
+            a for a in attempts
+            if (target is None or target in str(a.get("target", "")))
+            and (
+                filter_family is None
+                or a.get("provenance", {}).get("model_family") in {filter_family, "*"}
+            )
+        ]
+        if not filtered:
+            continue
+        shown += 1
+        lines.append(f"## Root Cause: `{rc_id}` ({len(filtered)} attempt(s))")
+        for idx, att in enumerate(filtered, 1):
+            prov = att.get("provenance", {})
+            lines.append(
+                f"{idx}. **[{att.get('status', 'trial')}]** target=`{att.get('target')}` "
+                f"model=`{prov.get('model_name', 'unknown')}` ({prov.get('model_family', 'unknown')}) "
+                f"op=`{att.get('mutation_operator', 'manual')}`"
+            )
+            lines.append(f"   - Hypothesis: {att.get('hypothesis')}")
+            lines.append(f"   - Edit: {att.get('edit_summary')} (Rationale: {att.get('rationale')})")
+            lines.append(
+                f"   - Predicted: {att.get('predicted_outcome')} | "
+                f"Observed: {json.dumps(att.get('observed_outcome', {}), sort_keys=True)}"
+            )
+            if att.get("lesson"):
+                lines.append(f"   - Validated lesson: {att['lesson']}")
+        lines.append("")
+
+    if shown == 0:
+        lines.append("No matching SIM entries for the requested filter.")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def resolve_active_harness_lessons(
+        ledger_path: Path,
+        *,
+        model_name: str,
+        skill: str | None = None,
+        max_lessons: int = 5,
+        fallback_paths: Sequence[Path] = (),
+) -> list[str]:
+    """Resolve active, non-superseded SIM lessons matching the current model family and skill."""
+    family = normalize_model_family(model_name)
+    active_skill = (skill or "research").strip()
+    # Track latest winning/superseding state per (root_cause_id, scope_family)
+    latest_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in _load_merged_sim_records(ledger_path, fallback_paths):
+        rc_id = str(rec.get("root_cause_id", "")).strip()
+        status = str(rec.get("status", "")).strip().lower()
+        if not rc_id or status not in {"active", "superseded"}:
+            continue
+        prov = rec.get("provenance") or {}
+        rec_family = str(prov.get("model_family") or normalize_model_family(str(prov.get("model_name", ""))))
+        rec_skill = str(prov.get("skill") or "*").strip()
+        if rec_family not in {family, "*"}:
+            continue
+        if rec_skill not in {active_skill, "*"}:
+            continue
+        latest_by_scope[(rc_id, rec_family)] = rec
+
+    lessons: list[str] = []
+    superseded_ids = {
+        rc_id
+        for (rc_id, scope_fam), rec in latest_by_scope.items()
+        if scope_fam == family and rec.get("status") == "superseded"
+    }
+    for (rc_id, _scope_fam), rec in latest_by_scope.items():
+        if rc_id in superseded_ids or rec.get("status") != "active":
+            continue
+        lesson = str(rec.get("lesson", "")).strip()
+        if lesson and lesson not in lessons:
+            lessons.append(lesson)
+            if len(lessons) >= max_lessons:
+                break
+    return lessons
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint (`python -m research_agent.research_subagent.utils.learning`)
+# ---------------------------------------------------------------------------
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Analyze eval history trends and manage Self-Improvement Memory (SIM)."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_trends = sub.add_parser("trends", help="Print improvement suggestions from eval history")
+    p_trends.add_argument("--history-dir", default="./output/eval_history")
+    p_trends.add_argument("--window-days", type=int, default=_DEFAULT_WINDOW_DAYS)
+
+    p_show = sub.add_parser("sim-show", help="Display SIM ledger grouped by root cause")
+    p_show.add_argument(
+        "--ledger",
+        default=os.environ.get("SIM_LEDGER_FILE", str(DEFAULT_SIM_LEDGER_PATH)),
+    )
+    p_show.add_argument("--target", default=None)
+    p_show.add_argument("--model", default=None)
+
+    p_rec = sub.add_parser("sim-record", help="Record an optimization attempt in SIM")
+    p_rec.add_argument(
+        "--ledger",
+        default=os.environ.get("SIM_LEDGER_FILE", str(DEFAULT_SIM_LEDGER_PATH)),
+    )
+    p_rec.add_argument("--root-cause", required=True)
+    p_rec.add_argument("--hypothesis", required=True)
+    p_rec.add_argument("--target", required=True)
+    p_rec.add_argument("--edit", required=True)
+    p_rec.add_argument("--rationale", required=True)
+    p_rec.add_argument("--predicted", default="")
+    p_rec.add_argument("--observed-json", default="{}")
+    p_rec.add_argument("--operator", default="manual")
+    p_rec.add_argument("--model", default=os.environ.get("MODEL_NAME", "unknown"))
+    p_rec.add_argument("--skill", default="*")
+    p_rec.add_argument("--status", choices=sorted(_VALID_SIM_STATUSES), default="trial")
+    p_rec.add_argument("--lesson", default="")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute CLI subcommands for trend analysis and SIM management."""
+    args = _build_cli_parser().parse_args(argv)
+    if args.command == "trends":
+        analysis = analyze_eval_trends(Path(args.history_dir), window_days=args.window_days)
+        sys.stdout.write(generate_improvement_suggestions(analysis))
+        return 0
+    if args.command == "sim-show":
+        sys.stdout.write(
+            format_sim_for_optimizer(
+                Path(args.ledger), target=args.target, model_name=args.model
+            )
+        )
+        return 0
+    if args.command == "sim-record":
+        observed = json.loads(args.observed_json)
+        saved = record_sim_entry(
+            Path(args.ledger),
+            SIMEntry(
+                root_cause_id=args.root_cause,
+                hypothesis=args.hypothesis,
+                target=args.target,
+                edit_summary=args.edit,
+                rationale=args.rationale,
+                predicted_outcome=args.predicted,
+                observed_outcome=observed if isinstance(observed, dict) else {"value": observed},
+                provenance={"model_name": args.model, "skill": args.skill},
+                mutation_operator=args.operator,
+                lesson=args.lesson,
+                status=args.status,
+            ),
+        )
+        sys.stdout.write(json.dumps(saved, sort_keys=True) + "\n")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

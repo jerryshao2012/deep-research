@@ -329,6 +329,35 @@ def _detect_self_correction(messages: list[Any], current_index: int, tool_name: 
     }
 
 
+def _summarize_verification_history(verification_history: Any) -> dict[str, Any]:
+    """Summarize verification rounds and root causes for metrics logging."""
+    history = (
+        [item for item in verification_history if isinstance(item, dict)]
+        if isinstance(verification_history, list)
+        else []
+    )
+    root_causes = sorted({
+        str(rc)
+        for item in history
+        for rc in (item.get("root_causes") or [])
+        if rc
+    })
+    final_score = history[-1].get("sufficiency_score") if history else None
+    return {
+        "rounds": len(history),
+        "passed_first_try": (
+            len(history) == 1 and history[0].get("status") == "complete"
+        ),
+        "root_causes": root_causes,
+        "final_sufficiency_score": (
+            round(float(final_score), 3)
+            if isinstance(final_score, (int, float))
+            else None
+        ),
+        "history": history,
+    }
+
+
 def collect_run_metrics(result: dict[str, Any], runtime_seconds: float, stream_fallback_used: bool) -> dict[str, Any]:
     """Collect golden-dataset metrics from a run result and runtime context.
 
@@ -488,12 +517,16 @@ def collect_run_metrics(result: dict[str, Any], runtime_seconds: float, stream_f
         "latency": {
             "runtime_seconds": round(runtime_seconds, 3),
         },
+        "verification": _summarize_verification_history(
+            result.get("verification_history")
+        ),
     }
 
 
 def collect_server_metrics(
         messages: list[Any],
         runtime_seconds: float,
+        verification_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Collect operational metrics for server/dev mode tracking.
 
@@ -628,6 +661,7 @@ def collect_server_metrics(
         "latency": {
             "runtime_seconds": round(runtime_seconds, 3),
         },
+        "verification": _summarize_verification_history(verification_history),
     }
 
 
@@ -821,6 +855,18 @@ def compare_records(
     else:
         per_metric["self_correction"] = "same"
 
+    base_verif = base_metrics.get("verification", {})
+    cand_verif = cand_metrics.get("verification", {})
+    if base_verif.get("rounds", 0) > 0 and cand_verif.get("rounds", 0) > 0:
+        base_rc = len(base_verif.get("root_causes") or [])
+        cand_rc = len(cand_verif.get("root_causes") or [])
+        if cand_rc < base_rc:
+            per_metric["verification"] = "better"
+        elif cand_rc > base_rc:
+            per_metric["verification"] = "worse"
+        else:
+            per_metric["verification"] = "same"
+
     verdict_values = [v for v in per_metric.values() if v in {"better", "same", "worse"}]
     if any(v == "worse" for v in verdict_values):
         overall = "worse"
@@ -845,6 +891,7 @@ async def log_server_metrics(
         model_name: str,
         context: dict[str, Any] | None = None,
         history_file: str | Path = "./output/eval_history/dev_server_runs.jsonl",
+        verification_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Log operational metrics for langgraph dev/server mode (async, non-blocking).
 
@@ -862,6 +909,7 @@ async def log_server_metrics(
         model_name: Name of the LLM model used
         context: Optional context metadata (subject, skill, doc_folder, no_web)
         history_file: Path to JSONL history file
+        verification_history: Optional per-round verification verdict summaries
 
     Returns:
         Dictionary with logged metrics summary for console output, or None on error
@@ -871,6 +919,7 @@ async def log_server_metrics(
         run_metrics = collect_server_metrics(
             messages=messages,
             runtime_seconds=runtime_seconds,
+            verification_history=verification_history,
         )
 
         # Extract summary stats for console output

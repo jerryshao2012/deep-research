@@ -2054,3 +2054,187 @@ def test_verification_hooks_declare_explicit_model_and_end_routes() -> None:
 
     assert getattr(middleware.after_model, "__can_jump_to__") == ["model", "end"]
     assert getattr(middleware.aafter_model, "__can_jump_to__") == ["model", "end"]
+
+
+# ---------------------------------------------------------------------------
+# SIM Step 1 & Step 3c: Verification root causes, cumulative history, HarnessMemory
+# ---------------------------------------------------------------------------
+
+
+def test_extract_verdict_root_causes_covers_all_defect_categories() -> None:
+    from research_agent.research_subagent.utils.citation_validator import (
+        CitationValidationCategory,
+        ValidationResult,
+    )
+    from research_agent.research_subagent.utils.verification import (
+        extract_verdict_root_causes,
+    )
+
+    citation_verdict = VerificationVerdict(
+        status="needs_revision",
+        sufficiency_score=0.0,
+        citation_blocking=True,
+        citation_defects=(
+            CitationDefect(code="placeholder_source", detail="example.com"),
+            CitationDefect(code="missing_url", detail="no url"),
+            CitationDefect(code="placeholder_source", detail="dup"),
+        ),
+    )
+    assert extract_verdict_root_causes(citation_verdict) == [
+        "citation:placeholder_source",
+        "citation:missing_url",
+    ]
+
+    judge_verdict = VerificationVerdict(
+        status="needs_revision",
+        sufficiency_score=0.45,
+        grounding_results=[
+            ValidationResult(
+                citation_index=1,
+                reachable=False,
+                grounded=False,
+                category=CitationValidationCategory.UNREACHABLE,
+            )
+        ],
+        adversarial_gaps=["Gap A", "Gap B"],
+    )
+    assert extract_verdict_root_causes(judge_verdict) == [
+        "grounding:unreachable",
+        "sufficiency:low_score",
+        "coverage:adversarial_gaps",
+    ]
+
+
+def test_format_feedback_includes_prior_verification_attempts_on_round_two() -> None:
+    verdict = VerificationVerdict(
+        status="needs_revision",
+        sufficiency_score=0.60,
+        adversarial_gaps=["Missing benchmark cost comparison", "Missing latency trade-off"],
+    )
+    prior_history = [
+        {
+            "round": 1,
+            "status": "needs_revision",
+            "sufficiency_score": 0.0,
+            "root_causes": ["citation:placeholder_source"],
+            "gap_count": 0,
+        }
+    ]
+    rendered = format_feedback(verdict, prior_history=prior_history)
+    assert "<PriorVerificationAttempts>" in rendered
+    assert "citation:placeholder_source" in rendered
+    assert "Do not re-introduce" in rendered
+
+
+def test_middleware_tracks_verification_history_and_forwards_to_eval_logger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    async def fake_verify_report(**kwargs: Any) -> VerificationVerdict:
+        round_seen = len(captured_rounds)
+        captured_rounds.append(round_seen)
+        if round_seen == 0:
+            return VerificationVerdict(
+                status="needs_revision",
+                sufficiency_score=0.55,
+                adversarial_gaps=["Gap 1", "Gap 2"],
+            )
+        return VerificationVerdict(
+            status="complete",
+            sufficiency_score=0.92,
+            adversarial_gaps=[],
+        )
+
+    async def fake_log_server_metrics(**kwargs: Any) -> dict[str, Any]:
+        captured_kwargs.update(kwargs)
+        return {"logged": True}
+
+    captured_rounds: list[int] = []
+    monkeypatch.setattr(agent_module, "ENABLE_VERIFICATION", True)
+    monkeypatch.setattr(agent_module, "MAX_VERIFICATION_ROUNDS", 2)
+    monkeypatch.setattr(agent_module, "ENABLE_EVAL_TRACKING", True)
+    monkeypatch.setattr(agent_module, "verify_report", fake_verify_report)
+    monkeypatch.setattr(agent_module, "log_server_metrics", fake_log_server_metrics)
+
+    middleware = agent_module.ResearchStateMiddleware()
+    state_r1 = _verification_state(report_modified_at="report-v1", verification_round=0)
+    state_r1["chat_start_time"] = time.time() - 1.5
+    updates_r1 = middleware.after_model(state_r1, runtime=None)
+
+    assert updates_r1 is not None
+    assert updates_r1["jump_to"] == "model"
+    assert len(updates_r1["verification_history"]) == 1
+    assert updates_r1["verification_history"][0]["root_causes"] == [
+        "sufficiency:low_score",
+        "coverage:adversarial_gaps",
+    ]
+
+    state_r2 = {
+        **state_r1,
+        **updates_r1,
+        "files": {
+            **state_r1["files"],
+            "/final_report.md": _report("Improved report", modified_at="report-v2"),
+        },
+    }
+    state_r2["completion_report_owned_fingerprint"] = completion_guard.artifact_fingerprint(
+        state_r2["files"]["/final_report.md"]
+    )
+    updates_r2 = middleware.after_model(state_r2, runtime=None)
+
+    assert updates_r2 is not None
+    assert len(updates_r2["verification_history"]) == 2
+    assert updates_r2["verification_history"][1]["status"] == "complete"
+    assert captured_kwargs["verification_history"] == updates_r2["verification_history"]
+
+
+def test_build_system_instruction_injects_harness_memory_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from research_agent.research_subagent.utils.learning import record_sim_entry
+
+    ledger = tmp_path / "sim_ledger.jsonl"
+    record_sim_entry(
+        ledger,
+        {
+            "root_cause_id": "citation:placeholder_source",
+            "hypothesis": "Local models hallucinate example.com",
+            "target": "prompts.py",
+            "edit_summary": "Add citation rule",
+            "rationale": "Avoid preflight failure",
+            "predicted_outcome": "+20% pass",
+            "observed_outcome": {"verdict": "keep"},
+            "provenance": {"model_name": "glm-4.7-flash:latest", "skill": "golden-dataset"},
+            "lesson": "Never use example.com placeholder URLs in Sources.",
+            "status": "active",
+        },
+    )
+
+    monkeypatch.setenv("MODEL_NAME", "glm-4.7-flash:latest")
+    monkeypatch.setenv("SIM_LEDGER_FILE", str(ledger))
+
+    # Disabled by default -> no <HarnessMemory>
+    monkeypatch.delenv("ENABLE_SIM_HARNESS_MEMORY", raising=False)
+    state: dict[str, Any] = {"skill": "golden-dataset", "effective_no_web": False}
+    instr_off = agent_module.ResearchStateMiddleware._build_system_instruction(
+        state, documents_available=False
+    )
+    assert "<HarnessMemory>" not in instr_off
+
+    # Enabled -> matching model_family + skill lesson injected
+    monkeypatch.setenv("ENABLE_SIM_HARNESS_MEMORY", "true")
+    instr_on = agent_module.ResearchStateMiddleware._build_system_instruction(
+        state, documents_available=False
+    )
+    assert "<HarnessMemory>" in instr_on
+    assert "Never use example.com placeholder URLs in Sources." in instr_on
+
+    # Different model family -> not injected
+    monkeypatch.setenv("MODEL_NAME", "claude-3-5-sonnet")
+    instr_other_model = agent_module.ResearchStateMiddleware._build_system_instruction(
+        state, documents_available=False
+    )
+    assert "<HarnessMemory>" not in instr_other_model
+

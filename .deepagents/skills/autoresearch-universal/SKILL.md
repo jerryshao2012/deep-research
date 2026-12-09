@@ -252,9 +252,16 @@ Files on disk are the source of truth. Your conversational memory of earlier cyc
 
 ### One cycle
 
-#### 1. Load state from disk
+#### 1. Load state + Self-Improvement Memory (SIM) from disk
 
-Read `.autoresearch/state.json`, `.autoresearch/prompt.txt`, and the last 5 lines of `.autoresearch/results.jsonl`. Do this every cycle — never skip.
+Read `.autoresearch/state.json`, `.autoresearch/prompt.txt`, and the last 5 lines of `.autoresearch/results.jsonl`. In addition, load the grouped **Self-Improvement Memory (SIM)** ledger and recent verification root causes:
+
+```bash
+uv run python -m research_agent.research_subagent.utils.learning sim-show
+uv run python -m research_agent.research_subagent.utils.learning trends
+```
+
+Do this every cycle — never skip. SIM groups all historical attempts (both `active` winners and `discarded` dead ends) by `root_cause_id` with model provenance so you never repeat a failed edit on the same model family.
 
 #### 2. Sample items
 
@@ -345,9 +352,35 @@ Log which operator was used in the JSONL entry. Rotate through operators so each
 
 Save the mutated prompt to `prompt.txt`.
 
-#### 8. Log
+**SIM Proposer Requirement**: Before saving `prompt.txt`, explicitly formulate:
+- `root_cause_id`: canonical failure tag (e.g., `citation:placeholder_source`, `sufficiency:low_score`, `premature_synthesis`)
+- `hypothesis`: why the harness/prompt caused this failure
+- `rationale`: why the chosen mutation operator fixes the root cause
+- `predicted_outcome`: expected validation-score or metric delta
+- **Dead-end check**: verify against `sim-show` output that an equivalent edit was NOT already `discarded` for the active `MODEL_NAME` family.
 
-Append a JSON line to `.autoresearch/results.jsonl`:
+#### 8. Log (Results + SIM Selector Ledger)
+
+Append a JSON line to `.autoresearch/results.jsonl` **and** record the outcome (whether `KEEP` or `DISCARD`) into the persistent SIM ledger so future cycles and model migrations inherit the causal history:
+
+```bash
+uv run python -m research_agent.research_subagent.utils.learning sim-record \
+  --root-cause "<root_cause_id>" \
+  --hypothesis "<hypothesis>" \
+  --target "<target_file_or_skill>" \
+  --edit "<one_line_edit_summary>" \
+  --rationale "<rationale>" \
+  --predicted "<predicted_outcome>" \
+  --observed-json '{"verdict": "<keep|discard>", "validation_delta": <delta>}' \
+  --operator "<mutation_operator>" \
+  --status "<active_if_keep_else_discarded>" \
+  --lesson "<concise_reusable_rule_when_status_is_active>"
+```
+
+**Continual Recursive Self-Improvement (CRSI — Cross-Model Continuation)**:
+When `MODEL_NAME` changes from prior entries in `sim-show`:
+1. Evaluate existing `active` SIM lessons on the fixed validation set before proposing new edits.
+2. If an inherited workaround is no longer needed or degrades efficiency on the new model family, record a `sim-record` entry for that `--root-cause` with `--status superseded` instead of wiping the ledger.
 
 ```json
 {

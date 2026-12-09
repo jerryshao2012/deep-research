@@ -234,3 +234,220 @@ class TestComputeBaselineFromHistory:
         assert result["record_count"] == 3
         # Median of [0.92, 0.95, 0.88] = 0.92
         assert result["median_success_rate"] == pytest.approx(0.92)
+
+
+# ---------------------------------------------------------------------------
+# SIM Step 2 & Step 3a: Verification Trends, SIM Ledger, CRSI & CLI
+# ---------------------------------------------------------------------------
+
+
+class TestSelfImprovementMemory:
+    def test_analyze_eval_trends_aggregates_verification_root_causes_and_models(
+        self, tmp_path: Path
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        records = [
+            {
+                **_make_record(now.isoformat(), 0.90, 10000, 40.0),
+                "model_name": "glm-4.7-flash:latest",
+                "metrics": {
+                    "tool_execution": {"success_rate": 0.90},
+                    "token_efficiency": {"total_tokens": 10000},
+                    "verification": {
+                        "rounds": 2,
+                        "passed_first_try": False,
+                        "root_causes": ["citation:placeholder_source", "sufficiency:low_score"],
+                    },
+                },
+            },
+            {
+                **_make_record(now.isoformat(), 0.95, 8000, 35.0),
+                "model_name": "claude-3-5-sonnet",
+                "metrics": {
+                    "tool_execution": {"success_rate": 0.95},
+                    "token_efficiency": {"total_tokens": 8000},
+                    "verification": {
+                        "rounds": 1,
+                        "passed_first_try": True,
+                        "root_causes": [],
+                    },
+                },
+            },
+        ]
+        (tmp_path / "runs.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+        analysis = analyze_eval_trends(tmp_path, window_days=30)
+        rc_map = {
+            item["root_cause"]: item["count"]
+            for item in analysis["verification_root_causes"]
+        }
+        assert rc_map["citation:placeholder_source"] == 1
+        assert rc_map["sufficiency:low_score"] == 1
+        assert "ollama_local" in analysis["model_breakdown"]
+        assert "anthropic" in analysis["model_breakdown"]
+
+        suggestions = generate_improvement_suggestions(analysis)
+        assert "citation:placeholder_source" in suggestions
+
+    def test_sim_ledger_groups_kept_and_discarded_and_resolves_crsi_supersession(
+        self, tmp_path: Path
+    ) -> None:
+        from research_agent.research_subagent.utils.learning import (
+            SIMEntry,
+            format_sim_for_optimizer,
+            group_sim_by_root_cause,
+            normalize_model_family,
+            record_sim_entry,
+            resolve_active_harness_lessons,
+        )
+
+        assert normalize_model_family("claude-3-7-sonnet") == "anthropic"
+        assert normalize_model_family("gemini-2.5-pro") == "gemini"
+        assert normalize_model_family("gpt-4.1") == "openai"
+        assert normalize_model_family("glm-4.7-flash:latest") == "ollama_local"
+
+        ledger = tmp_path / "sim_ledger.jsonl"
+
+        # 1. Failed attempt (must be retained for Proposer memory!)
+        record_sim_entry(
+            ledger,
+            SIMEntry(
+                root_cause_id="premature_synthesis",
+                hypothesis="Model stops after subagent task without write_file",
+                target="prompts.py",
+                edit_summary="Moved write_file mention to footer",
+                rationale="Recency bias",
+                predicted_outcome="+10% completion",
+                observed_outcome={"verdict": "discard", "score_delta": -1},
+                provenance={"model_name": "glm-4.7-flash:latest", "skill": "*"},
+                mutation_operator="restructure",
+                status="discarded",
+            ),
+        )
+        # 2. Winning attempt on ollama_local
+        record_sim_entry(
+            ledger,
+            SIMEntry(
+                root_cause_id="premature_synthesis",
+                hypothesis="Model outputs narrative chat before write_file",
+                target="prompts.py",
+                edit_summary="Forbid narrative transition before write_file",
+                rationale="Eliminate chat turn trap",
+                predicted_outcome="+25% completion",
+                observed_outcome={"verdict": "keep", "score_delta": 3},
+                provenance={"model_name": "glm-4.7-flash:latest", "skill": "*"},
+                mutation_operator="add_constraint",
+                lesson="Call write_file('/final_report.md') immediately without narrative preamble.",
+                status="active",
+            ),
+        )
+        # 3. Universal active lesson across all models for golden-dataset
+        record_sim_entry(
+            ledger,
+            {
+                "root_cause_id": "missing_rag_context_column",
+                "hypothesis": "Groundedness judge scores 1/5 when Context column is blank",
+                "target": "golden-dataset/SKILL.md",
+                "edit_summary": "Require verbatim passage in Context column",
+                "rationale": "Judge requires grounding passage",
+                "predicted_outcome": "Groundedness +1.5",
+                "observed_outcome": {"verdict": "keep", "score_delta": 2},
+                "provenance": {"model_name": "*", "model_family": "*", "skill": "golden-dataset"},
+                "lesson": "Populate every CSV Context cell with the supporting source passage.",
+                "status": "active",
+            },
+        )
+
+        grouped = group_sim_by_root_cause(ledger)
+        assert len(grouped["premature_synthesis"]) == 2
+        assert grouped["premature_synthesis"][0]["status"] == "discarded"
+        assert grouped["premature_synthesis"][1]["status"] == "active"
+
+        formatted = format_sim_for_optimizer(ledger, target="prompts.py")
+        assert "premature_synthesis" in formatted
+        assert "Moved write_file mention to footer" in formatted
+        assert "discarded" in formatted
+
+        # Ollama gets both the ollama_local lesson and the universal golden-dataset lesson
+        ollama_lessons = resolve_active_harness_lessons(
+            ledger, model_name="glm-4.7-flash:latest", skill="golden-dataset"
+        )
+        assert len(ollama_lessons) == 2
+
+        # Gemini only gets the universal golden-dataset lesson
+        gemini_lessons = resolve_active_harness_lessons(
+            ledger, model_name="gemini-2.5-pro", skill="golden-dataset"
+        )
+        assert gemini_lessons == [
+            "Populate every CSV Context cell with the supporting source passage."
+        ]
+
+        # CRSI Supersession: if a later run supersedes premature_synthesis on ollama_local, it drops out
+        record_sim_entry(
+            ledger,
+            {
+                "root_cause_id": "premature_synthesis",
+                "hypothesis": "Newer local model handles write_file natively",
+                "target": "prompts.py",
+                "edit_summary": "Retired redundant preamble constraint",
+                "rationale": "Save prompt tokens on upgraded model",
+                "predicted_outcome": "Same score, -5% tokens",
+                "observed_outcome": {"verdict": "keep", "score_delta": 0},
+                "provenance": {"model_name": "qwen3:32b", "skill": "*"},
+                "status": "superseded",
+            },
+        )
+        ollama_after = resolve_active_harness_lessons(
+            ledger, model_name="qwen3:32b", skill="golden-dataset"
+        )
+        assert ollama_after == [
+            "Populate every CSV Context cell with the supporting source passage."
+        ]
+
+    def test_learning_cli_sim_record_and_show_roundtrip(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from research_agent.research_subagent.utils.learning import (
+            main as learning_main,
+        )
+
+        ledger = tmp_path / "cli_sim.jsonl"
+        rc = learning_main(
+            [
+                "sim-record",
+                "--ledger",
+                str(ledger),
+                "--root-cause",
+                "citation:missing_url",
+                "--hypothesis",
+                "Subagent omitted URLs in summary",
+                "--target",
+                "prompts.py",
+                "--edit",
+                "Require verbatim URLs in subagent return",
+                "--rationale",
+                "Preserve URLs for synthesizer",
+                "--predicted",
+                "+15% citation pass",
+                "--observed-json",
+                '{"verdict": "keep", "score_delta": 2}',
+                "--model",
+                "claude-3-5-sonnet",
+                "--skill",
+                "research",
+                "--status",
+                "active",
+                "--lesson",
+                "Always return verbatim HTTP(S) URLs from subagent findings.",
+            ]
+        )
+        assert rc == 0
+        capsys.readouterr()
+
+        rc_show = learning_main(["sim-show", "--ledger", str(ledger)])
+        assert rc_show == 0
+        out = capsys.readouterr().out
+        assert "citation:missing_url" in out
+        assert "Always return verbatim HTTP(S) URLs from subagent findings." in out
+

@@ -16,7 +16,7 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, NotRequired
@@ -114,12 +114,18 @@ from research_agent.research_subagent.utils.eval_tracking import log_server_metr
 from research_agent.research_subagent.utils.knowledge_filesystem import (
     normalize_path_for_filesystem_tools,
 )
+from research_agent.research_subagent.utils.learning import (
+    DEFAULT_SIM_LEDGER_PATH,
+    FALLBACK_SIM_LEDGER_PATH,
+    resolve_active_harness_lessons,
+)
 from research_agent.research_subagent.utils.skill_registry import get_skill_registry
 from research_agent.research_subagent.utils.verification import (
     ENABLE_VERIFICATION,
     MAX_VERIFICATION_ROUNDS,
     VerificationVerdict,
     format_feedback,
+    summarize_verdict_entry,
     verify_report,
 )
 
@@ -233,7 +239,9 @@ def _build_citation_correction_todo(*, correction: int, limit: int) -> dict[str,
 
 def _format_citation_correction_feedback(
     defects: tuple[CitationDefect, ...],
-) -> str:
+    *,
+    prior_history: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[VerificationVerdict, str]:
     """Build bounded correction guidance from fixed defect categories."""
     verdict = VerificationVerdict(
         status="needs_revision",
@@ -242,7 +250,7 @@ def _format_citation_correction_feedback(
         citation_blocking=True,
         citation_defects=defects,
     )
-    return format_feedback(verdict)
+    return verdict, format_feedback(verdict, prior_history=prior_history)
 
 
 def _filtered_verification_todos(state: Mapping[str, Any]) -> list[Any]:
@@ -290,12 +298,23 @@ def _apply_structural_citation_policy(
     updates.update(STRUCTURAL_CITATION_REJECTION_CLEAR_UPDATE)
     if used < limit:
         correction = used + 1
+        prior_history = [
+            dict(item)
+            for item in list(state.get("verification_history") or [])
+            if isinstance(item, Mapping)
+        ]
+        verdict, feedback = _format_citation_correction_feedback(
+            audit.defects,
+            prior_history=prior_history,
+        )
         updates.update(CITATION_FAILURE_CLEAR_UPDATE)
         updates["completion_report_owned_fingerprint"] = report_fingerprint
         updates["citation_corrections_used"] = correction
-        updates["verification_feedback"] = _format_citation_correction_feedback(
-            audit.defects
-        )
+        updates["verification_feedback"] = feedback
+        updates["verification_history"] = [
+            *prior_history,
+            summarize_verdict_entry(verdict, len(prior_history) + 1),
+        ]
         updates["todos"] = filtered_todos + [
             _build_citation_correction_todo(
                 correction=correction,
@@ -940,8 +959,18 @@ def _apply_verification_verdict(
     verification_round: int,
     report_modified_at: str,
     report_fingerprint: str,
+    prior_history: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Apply one verdict without consuming completion-guard attempts."""
+    history = [
+        dict(item)
+        for item in list(prior_history or [])
+        if isinstance(item, Mapping)
+    ]
+    updates["verification_history"] = [
+        *history,
+        summarize_verdict_entry(verdict, len(history) + 1),
+    ]
     updates["completion_report_owned_fingerprint"] = report_fingerprint
     updates["todos"] = filtered_todos + [
         _build_verification_todo(
@@ -973,7 +1002,10 @@ def _apply_verification_verdict(
         updates["completion_verified_report_fingerprint"] = None
         return
 
-    updates["verification_feedback"] = format_feedback(verdict)
+    updates["verification_feedback"] = format_feedback(
+        verdict,
+        prior_history=history,
+    )
     updates.setdefault("messages", [])
     if isinstance(updates["messages"], list):
         updates["messages"].append(_tag_verification_intermediate(terminal))
@@ -1462,11 +1494,13 @@ class ResearchStateMiddleware(AgentMiddleware):
             ):
                 updates["verification_round"] = 0
                 updates["verification_feedback"] = None
+                updates["verification_history"] = []
                 updates["research_pass"] = 0
 
             if is_fresh_message:
                 updates["verification_round"] = 0
                 updates["verification_feedback"] = None
+                updates["verification_history"] = []
                 updates["research_pass"] = 0
                 updates["_last_user_msg_hash"] = msg_hash
 
@@ -1685,6 +1719,10 @@ class ResearchStateMiddleware(AgentMiddleware):
                     verification_round=verification_round,
                     report_modified_at=report_modified_at,
                     report_fingerprint=report_fingerprint,
+                    prior_history=updates.get(
+                        "verification_history",
+                        state.get("verification_history"),
+                    ),
                 )
 
         effective_state = {**state, **updates}
@@ -1760,6 +1798,9 @@ class ResearchStateMiddleware(AgentMiddleware):
                             model_name=model_name,
                             context=context,
                             history_file=EVAL_HISTORY_FILE,
+                            verification_history=effective_state.get(
+                                "verification_history"
+                            ),
                         )
 
                     log_result = _run_async_from_sync(
@@ -1885,6 +1926,10 @@ class ResearchStateMiddleware(AgentMiddleware):
                     verification_round=verification_round,
                     report_modified_at=report_modified_at,
                     report_fingerprint=report_fingerprint,
+                    prior_history=updates.get(
+                        "verification_history",
+                        state.get("verification_history"),
+                    ),
                 )
 
         effective_state = {**state, **updates}
@@ -1951,6 +1996,9 @@ class ResearchStateMiddleware(AgentMiddleware):
                         model_name=model_name,
                         context=context,
                         history_file=EVAL_HISTORY_FILE,
+                        verification_history=effective_state.get(
+                            "verification_history"
+                        ),
                     )
                     logger.info("✅ Metrics logging completed (async)")
                 except Exception as e:
@@ -2244,6 +2292,29 @@ class ResearchStateMiddleware(AgentMiddleware):
         verification_feedback = state.get("verification_feedback")
         if verification_feedback:
             instruction += "\n\n" + verification_feedback
+
+        # --- Opt-in SIM Harness Memory conditioning (CRSI) ---
+        if str2bool(os.environ.get("ENABLE_SIM_HARNESS_MEMORY"), False):
+            sim_ledger_path = Path(
+                os.environ.get("SIM_LEDGER_FILE", str(DEFAULT_SIM_LEDGER_PATH))
+            )
+            active_model = os.environ.get(
+                "MODEL_NAME", os.environ.get("AZURE_OPENAI_DEPLOYMENT", "unknown")
+            )
+            lessons = resolve_active_harness_lessons(
+                sim_ledger_path,
+                model_name=active_model,
+                skill=state.get("skill"),
+                fallback_paths=(FALLBACK_SIM_LEDGER_PATH,),
+            )
+            if lessons:
+                bullet_lines = "\n".join(f"- {lesson}" for lesson in lessons)
+                instruction += (
+                    "\n\n<HarnessMemory>\n"
+                    "Validated lessons for current model/skill configuration:\n"
+                    f"{bullet_lines}\n"
+                    "</HarnessMemory>"
+                )
 
         # --- General state context ---
         # Tell the agent what files already exist so it can decide the right
